@@ -1,0 +1,20 @@
+#
+# Thread pool: a worker that runs the login of a new connection and
+# waits for the client's reply must not count as busy. Otherwise a few
+# clients that connect and never answer stop the group from serving
+# its low priority queue: new logins and statements outside of a
+# transaction.
+#
+SET @saved_connect_timeout= @@GLOBAL.connect_timeout;
+SET GLOBAL connect_timeout= 600;
+# The admin interface is served by the high priority queue.
+# Open 8 TCP connections that never answer the server
+# A new login is served
+result
+new login served
+# A statement of an existing session outside of a transaction is served
+SELECT 'statement served' AS result;
+result
+statement served
+# Close the half-open connections
+SET GLOBAL connect_timeout= @saved_connect_timeout;

@@ -118,6 +118,8 @@ struct connection_t {
   bool logged_in;
   bool bound_to_poll_descriptor;
   bool waiting;
+  /* The current wait counts towards waiting_thread_count. */
+  bool waiting_busy;
   uint tickets;
   ulonglong queue_enter_time;
 };
@@ -391,7 +393,8 @@ inline bool too_many_active_threads(
 /*
   Limit the number of 'busy' threads by 1 + thread_pool_oversubscribe. A thread
   is busy if it is in either the active state or the waiting state (i.e. between
-  thd_wait_begin() / thd_wait_end() calls).
+  thd_wait_begin() / thd_wait_end() calls). Waits during the login of a
+  connection are not counted, see tp_wait_begin().
 */
 
 inline bool too_many_busy_threads(const thread_group_t &thread_group) noexcept {
@@ -1184,16 +1187,22 @@ static connection_t *get_event(worker_thread_t *current_thread,
   DBUG_RETURN(connection);
 }
 
+namespace {
+
 /**
   Tells the pool that worker starts waiting  on IO, lock, condition,
   sleep() or similar.
+
+  @param thread_group  group of the worker
+  @param busy          whether the waiting worker counts as busy, see
+                       too_many_busy_threads()
 */
 
-static void wait_begin(thread_group_t *thread_group) noexcept {
+void wait_begin(thread_group_t *thread_group, bool busy) noexcept {
   DBUG_ENTER("wait_begin");
   mysql_mutex_lock(&thread_group->mutex);
   thread_group->active_thread_count--;
-  thread_group->waiting_thread_count++;
+  if (busy) thread_group->waiting_thread_count++;
 
   assert(thread_group->active_thread_count >= 0);
   assert(thread_group->connection_count > 0);
@@ -1217,14 +1226,17 @@ static void wait_begin(thread_group_t *thread_group) noexcept {
   Tells the pool has finished waiting.
 */
 
-static void wait_end(thread_group_t *thread_group) noexcept {
+void wait_end(thread_group_t *thread_group, bool busy) noexcept {
   DBUG_ENTER("wait_end");
   mysql_mutex_lock(&thread_group->mutex);
   thread_group->active_thread_count++;
-  thread_group->waiting_thread_count--;
+  if (busy) thread_group->waiting_thread_count--;
+  assert(thread_group->waiting_thread_count >= 0);
   mysql_mutex_unlock(&thread_group->mutex);
   DBUG_VOID_RETURN;
 }
+
+}  // namespace
 
 /**
   Allocate/initialize a new connection structure.
@@ -1239,6 +1251,7 @@ static connection_t *alloc_connection(THD *thd) noexcept {
   if (connection) {
     connection->thd = thd;
     connection->waiting = false;
+    connection->waiting_busy = false;
     connection->logged_in = false;
     connection->bound_to_poll_descriptor = false;
     connection->abs_wait_timeout = ULLONG_MAX;
@@ -1347,7 +1360,15 @@ void tp_wait_begin(THD *thd, int type [[maybe_unused]]) {
   if (connection) {
     assert(!connection->waiting);
     connection->waiting = true;
-    wait_begin(connection->thread_group);
+    /*
+      A worker that runs the login of a connection does not count as busy
+      while it waits: the client decides how long the worker waits for its
+      reply. Counting such workers would let clients that connect and never
+      answer keep the group from serving its low priority queue: new logins
+      and statements outside of a transaction.
+    */
+    connection->waiting_busy = connection->logged_in;
+    wait_begin(connection->thread_group, connection->waiting_busy);
   }
   DBUG_VOID_RETURN;
 }
@@ -1364,7 +1385,7 @@ void tp_wait_end(THD *thd) {
   if (connection) {
     assert(connection->waiting);
     connection->waiting = false;
-    wait_end(connection->thread_group);
+    wait_end(connection->thread_group, connection->waiting_busy);
   }
   DBUG_VOID_RETURN;
 }
