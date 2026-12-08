@@ -1,0 +1,4 @@
+--thread-handling=pool-of-threads
+--thread-pool-size=1
+--thread-pool-oversubscribe=1
+--admin-address=127.0.0.1

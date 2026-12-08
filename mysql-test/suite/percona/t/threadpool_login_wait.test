@@ -1,0 +1,94 @@
+--echo #
+--echo # Thread pool: a worker that runs the login of a new connection and
+--echo # waits for the client's reply must not count as busy. Otherwise a few
+--echo # clients that connect and never answer stop the group from serving
+--echo # its low priority queue: new logins and statements outside of a
+--echo # transaction.
+--echo #
+
+--source include/not_windows.inc
+--source include/have_pool_of_threads.inc
+--source include/count_sessions.inc
+
+--disable_query_log
+CALL mtr.add_suppression("Failed to initialize TLS for channel: mysql_admin");
+CALL mtr.add_suppression("Failed to set up SSL because of the following SSL library error");
+--enable_query_log
+
+# More half-open connections than the group allows busy threads
+# (thread_pool_oversubscribe + 1 = 2).
+--let $half_open= 8
+
+SET @saved_connect_timeout= @@GLOBAL.connect_timeout;
+SET GLOBAL connect_timeout= 600;
+
+--echo # The admin interface is served by the high priority queue.
+--connect (con_admin,127.0.0.1,root,,test,$MASTER_ADMINPORT)
+--connect (con_user,localhost,root,,test)
+
+--connection default
+--let $holder= $MYSQLTEST_VARDIR/tmp/threadpool_login_wait.pl
+--let $stop_file= $MYSQLTEST_VARDIR/tmp/threadpool_login_wait.stop
+--let $pid_file= $MYSQLTEST_VARDIR/tmp/threadpool_login_wait.pid
+--let $output_file= $MYSQLTEST_VARDIR/tmp/threadpool_login_wait.out
+--let _HOLDER= $holder
+--perl
+  open(my $f, '>', $ENV{'_HOLDER'}) or die "open: $!";
+  print $f <<'HOLDER';
+use strict;
+use IO::Socket::INET;
+open(STDERR, '>&', STDOUT) or die "dup: $!";
+my ($port, $count, $stop_file) = @ARGV;
+my @socks;
+for (1 .. $count) {
+  my $s = IO::Socket::INET->new(PeerAddr => '127.0.0.1', PeerPort => $port,
+                                Proto => 'tcp')
+    or die "connect: $!";
+  push @socks, $s;
+}
+my $deadline = time + 300;
+sleep 1 while (!-e $stop_file && time < $deadline);
+close($_) for @socks;
+HOLDER
+  close($f);
+EOF
+
+--echo # Open $half_open TCP connections that never answer the server
+--let $command= perl
+--let $command_opt= $holder $MASTER_MYPORT $half_open $stop_file
+--source include/start_proc_in_background.inc
+
+--connection con_admin
+--let $wait_condition= SELECT COUNT(*) = $half_open FROM information_schema.processlist WHERE USER = 'unauthenticated user'
+--source include/wait_condition.inc
+
+--echo # A new login is served
+--exec $MYSQL --protocol=TCP --host=127.0.0.1 --port=$MASTER_MYPORT --connect-timeout=10 -e "SELECT 'new login served' AS result"
+
+--echo # A statement of an existing session outside of a transaction is served
+--connection con_user
+SELECT 'statement served' AS result;
+
+--echo # Close the half-open connections
+--connection default
+--write_file $stop_file
+EOF
+--source include/wait_proc_to_finish.inc
+--remove_file $pid_file
+--remove_file $stop_file
+--remove_file $holder
+--let _OUT= $output_file
+--perl
+  die "holder failed: " . `cat $ENV{'_OUT'}` if -s $ENV{'_OUT'};
+EOF
+--remove_file $output_file
+
+--connection con_admin
+--let $wait_condition= SELECT COUNT(*) = 0 FROM information_schema.processlist WHERE USER = 'unauthenticated user'
+--source include/wait_condition.inc
+
+--disconnect con_admin
+--disconnect con_user
+--connection default
+SET GLOBAL connect_timeout= @saved_connect_timeout;
+--source include/wait_until_count_sessions.inc
